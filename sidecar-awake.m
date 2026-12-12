@@ -21,6 +21,10 @@
 //         Lock the iPad and wake it again, or plug/unplug the cable, to reconnect.
 //   - The USB cable is plugged in or pulled out while the iPad screen is on -> connect again
 //     over the new route (cable, or Wi-Fi without it).
+//   - After such a drop the iPad may need 20-30 s before it accepts a wireless session, while a
+//     locked iPad's lock screen goes dark on its own about 10 s after the drop. The iPad was on
+//     when the session was lost, so retries continue every 5 s for 90 s even if it goes dark
+//     meanwhile. An iPad you turned off yourself before a drop is still never reconnected.
 //   - Another iPad is already connected -> do nothing.
 //   - No other screen on this Mac (a Mac mini with only the iPad): macOS closes a Sidecar
 //     session that would be the last online display, so a hidden virtual screen is created
@@ -44,7 +48,7 @@
 #import <dlfcn.h>
 #import <stdarg.h>
 
-#define VERSION "1.1.0"
+#define VERSION "1.2.0"
 
 static NSString *const Domain = @"local.sidecar-awake";
 static const unsigned long long ScreenOnBit = 1ULL << 39;
@@ -54,6 +58,8 @@ static const double ConnectTimeout = 60;
 static const double SteadySession = 60;     // a session that lasted this long counts as working
 static const double SettleTime = 3;         // let macOS settle after a session ends or the cable changes
 static const double CableWindow = 10;       // a session that ends this soon after a cable change was ended by it
+static const double RescueWindow = 90;      // keep reconnecting this long after losing a session the iPad was on for
+static const double RescueRetry = 5;
 // After a session ends, a locked iPad shows its lock screen for about 8 s and then goes dark, and a dark
 // iPad is never connected. So the first reconnect has to happen within that window.
 
@@ -70,6 +76,7 @@ typedef struct {
     BOOL inSession;       // a session was seen on the last poll
     double sessionSince;  // when that session was first seen
     double cableAt;       // when the cable was last plugged or pulled
+    double rescueUntil;   // reconnecting after a lost session, even if the iPad screen goes dark meanwhile
 } Machine;
 
 typedef struct {
@@ -92,6 +99,12 @@ static void Failed(Machine *m, double now) { Backoff(m, now, 10); }
 
 static void Arm(Machine *m, double at) { m->armed = YES; m->tries = 0; m->nextTry = at; }
 
+// A connection attempt failed: while rescuing a lost session retry every 5 s, otherwise back off.
+static void AttemptFailed(Machine *m, double now) {
+    if (now < m->rescueUntil) m->nextTry = now + RescueRetry;
+    else Failed(m, now);
+}
+
 static BOOL Step(Machine *m, Input in) {
     if (in.screen == ScreenUnknown) {
         if (m->unseenSince == 0) m->unseenSince = in.now;
@@ -102,24 +115,27 @@ static BOOL Step(Machine *m, Input in) {
     if (in.cableChanged) m->cableAt = in.now;
     if (in.screen == ScreenOn && m->lastKnown != ScreenOn) Arm(m, in.now);
     if (in.screen == ScreenOn && in.cableChanged) Arm(m, in.now + SettleTime);
-    if (in.screen == ScreenOff) m->armed = NO;
+    if (in.screen == ScreenOff && in.now >= m->rescueUntil) m->armed = NO;
     m->lastKnown = in.screen;
     if (in.connected) {
         if (!m->inSession) { m->inSession = YES; m->sessionSince = in.now; }
         m->armed = NO;
+        m->rescueUntil = 0;
         return NO;
     }
     if (m->inSession) {   // the session just ended
         double lasted = in.now - m->sessionSince;
         m->inSession = NO;
         if (lasted >= SteadySession) m->tries = 0;
-        if (in.screen == ScreenOn && !m->armed) {
-            if (m->cableAt && in.now - m->cableAt <= CableWindow) Arm(m, in.now + SettleTime);
-            else if (in.noOtherScreen) {
+        if (in.screen == ScreenOn) {
+            BOOL byCable = m->cableAt && in.now - m->cableAt <= CableWindow;
+            if (byCable && !m->armed) Arm(m, in.now + SettleTime);
+            else if (!byCable && in.noOtherScreen && !m->armed) {
                 m->armed = YES;
                 if (lasted < SteadySession) Backoff(m, in.now, SettleTime);   // 3 s, then 6, 12, 24 ... if it keeps dropping
                 else m->nextTry = in.now + SettleTime;
             }
+            if (m->armed) m->rescueUntil = in.now + RescueWindow;
         }
     }
     return m->armed && !in.otherConnected && !in.busy && in.now >= m->nextTry;
@@ -425,7 +441,7 @@ static void Run(BOOL dryRun) {
                 lastFound = r.found; lastScreen = r.screen; lastConnected = r.connected;
             }
 
-            if (busy && now - busySince > ConnectTimeout) { busy = NO; Failed(&m, now); Log(@"连接没有回应，稍后重试"); }
+            if (busy && now - busySince > ConnectTimeout) { busy = NO; AttemptFailed(&m, now); Log(@"连接没有回应，稍后重试"); }
 
             if (!r.connected) mirrored = NO;
             if (anchor && r.connected && !mirrored) {
@@ -455,7 +471,8 @@ static void Run(BOOL dryRun) {
             anchorUntil = now + ConnectTimeout;
             BOOL usb = IPadOnUSB();
             id config = [manager respondsToSelector:@selector(connectToDevice:withConfig:completion:)] ? FullScreenConfig(usb) : nil;
-            Log(@"%@ 亮屏且没连 → 连接随航（%@）%@", name, config ? (usb ? @"有线" : @"无线") : @"系统默认方式",
+            Log(@"%@ %@ → 连接随航（%@）%@", name, r.screen == ScreenOn ? @"亮屏且没连" : @"刚断开（断开时亮着）",
+                config ? (usb ? @"有线" : @"无线") : @"系统默认方式",
                 m.tries ? [NSString stringWithFormat:@"，第 %d 次", m.tries + 1] : @"");
             busy = YES; busySince = now;
             void (^done)(NSError *) = ^(NSError *error) {
@@ -464,7 +481,7 @@ static void Run(BOOL dryRun) {
                     busy = NO;
                     double t = NSProcessInfo.processInfo.systemUptime;
                     if (error) {
-                        Failed(&m, t);
+                        AttemptFailed(&m, t);
                         Log(@"连接失败：%@%@", error.localizedDescription,
                             m.armed ? [NSString stringWithFormat:@"，%.0f 秒后重试", m.nextTry - t] : @"，先不试了，下次 iPad 亮屏再连");
                     } else {
@@ -577,7 +594,7 @@ static int SelfTest(void) {
     in.connected = YES; in.now = 3;            Step(&m, in);
     in.connected = NO; in.now = 100;           EXPECT(!Step(&m, in), "only screen, dropped: settle for 3 s");
     in.now = 103;                              EXPECT(Step(&m, in), "only screen, dropped while on: reconnect");
-    in.screen = ScreenOff; in.now = 104;       EXPECT(!Step(&m, in), "only screen, but screen went dark: never connect");
+    in.screen = ScreenOff; in.now = 104;       EXPECT(Step(&m, in), "only screen, lock screen went dark right after the drop: still reconnect");
     m = (Machine){ 0 };
     in = ON(.connected = YES, .noOtherScreen = YES); Step(&m, in);
     in.connected = NO; in.now = 10;            EXPECT(!Step(&m, in), "only screen, a 10 s session dropped: settle");
@@ -595,6 +612,30 @@ static int SelfTest(void) {
     in.cableChanged = YES; in.connected = NO; in.now = 50;
                                                EXPECT(!Step(&m, in), "only screen, cable pulled and dropped in one poll: settle");
     in.cableChanged = NO; in.now = 53;         EXPECT(Step(&m, in), "only screen, cable pulled: reconnect over Wi-Fi");
+
+    // Cable pulled (2026-12-12 13:27): the iPad needs ~30 s before it takes a wireless session and its
+    // lock screen goes dark ~14 s after the drop. Keep retrying for 90 s anyway.
+    m = (Machine){ 0 };
+    in = ON(.connected = YES, .noOtherScreen = YES); Step(&m, in);
+    in.cableChanged = YES; in.now = 100;       Step(&m, in);
+    in.cableChanged = NO; in.connected = NO; in.now = 103;
+                                               Step(&m, in);
+    in.now = 106;                              EXPECT(Step(&m, in), "cable pulled: first wireless try");
+    AttemptFailed(&m, 107);
+    in.screen = ScreenOff; in.now = 117;       EXPECT(Step(&m, in), "lock screen went dark by itself after the drop: keep retrying");
+    AttemptFailed(&m, 118);
+    in.now = 123;                              EXPECT(Step(&m, in), "retry every 5 s while rescuing");
+    AttemptFailed(&m, 124);
+    in.now = 200;                              EXPECT(!Step(&m, in), "90 s after the drop, a dark iPad is left alone");
+    in.connected = YES; in.screen = ScreenOn; in.now = 300; Step(&m, in);
+    EXPECT(m.rescueUntil == 0, "a working session ends the rescue");
+
+    // You turned the iPad off yourself, then the session dropped (the overnight case): never relight it.
+    m = (Machine){ 0 };
+    in = ON(.connected = YES, .noOtherScreen = YES); Step(&m, in);
+    in.screen = ScreenOff; in.now = 10;        Step(&m, in);
+    in.connected = NO; in.now = 5000;          EXPECT(!Step(&m, in), "dark when the session dropped: no reconnect");
+    in.now = 5010;                             EXPECT(!Step(&m, in), "and still none later");
 
     // Cable plugged back in while the iPad is on and not connected: connect.
     m = (Machine){ 0 };
