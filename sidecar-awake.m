@@ -14,8 +14,13 @@
 //   - iPad screen turns on (or the iPad comes into range with its screen on), not connected
 //       -> connect. Failed attempts retry after 10 s, 20 s, 40 s ... up to 6 tries.
 //   - iPad screen off -> never connect. A live session is left alone.
-//   - The session ends while the iPad screen stays on (you disconnected it yourself)
-//       -> leave it. Lock the iPad and wake it again to reconnect.
+//   - The session ends while the iPad screen stays on:
+//       - this Mac has no other screen -> reconnect (otherwise there is no screen left to fix it from).
+//         A session that keeps dropping within a minute backs off and gives up after 6 tries.
+//       - this Mac has another screen -> treat it as your own disconnect and leave it.
+//         Lock the iPad and wake it again, or plug/unplug the cable, to reconnect.
+//   - The USB cable is plugged in or pulled out while the iPad screen is on -> connect again
+//     over the new route (cable, or Wi-Fi without it).
 //   - Another iPad is already connected -> do nothing.
 //   - No other screen on this Mac (a Mac mini with only the iPad): macOS closes a Sidecar
 //     session that would be the last online display, so a hidden virtual screen is created
@@ -39,13 +44,18 @@
 #import <dlfcn.h>
 #import <stdarg.h>
 
-#define VERSION "1.0.0"
+#define VERSION "1.1.0"
 
 static NSString *const Domain = @"local.sidecar-awake";
 static const unsigned long long ScreenOnBit = 1ULL << 39;
 static const double UnseenResetsAfter = 30;   // iPad out of sight this long: its next screen-on counts as new
 static const int MaxTries = 6;
 static const double ConnectTimeout = 60;
+static const double SteadySession = 60;     // a session that lasted this long counts as working
+static const double SettleTime = 3;         // let macOS settle after a session ends or the cable changes
+static const double CableWindow = 10;       // a session that ends this soon after a cable change was ended by it
+// After a session ends, a locked iPad shows its lock screen for about 8 s and then goes dark, and a dark
+// iPad is never connected. So the first reconnect has to happen within that window.
 
 typedef NS_ENUM(int, Screen) { ScreenUnknown = 0, ScreenOff, ScreenOn };
 
@@ -54,12 +64,33 @@ typedef NS_ENUM(int, Screen) { ScreenUnknown = 0, ScreenOff, ScreenOn };
 typedef struct {
     Screen lastKnown;     // last on/off seen; unknown at start
     double unseenSince;   // when the iPad dropped out of sight, 0 while seen
-    BOOL armed;           // screen came on and no session has existed since
+    BOOL armed;           // should connect once nextTry has passed
     int tries;
     double nextTry;
+    BOOL inSession;       // a session was seen on the last poll
+    double sessionSince;  // when that session was first seen
+    double cableAt;       // when the cable was last plugged or pulled
 } Machine;
 
-typedef struct { Screen screen; BOOL connected, otherConnected, busy; double now; } Input;
+typedef struct {
+    Screen screen;
+    BOOL connected, otherConnected, busy;
+    BOOL noOtherScreen;   // the iPad is (or was) this Mac's only screen
+    BOOL cableChanged;    // the iPad's USB cable was plugged in or pulled out since the last poll
+    double now;
+} Input;
+
+static void Backoff(Machine *m, double now, double first) {
+    if (++m->tries >= MaxTries) { m->armed = NO; return; }
+    double wait = first;
+    for (int i = 1; i < m->tries; i++) wait *= 2;
+    m->nextTry = now + (wait > 300 ? 300 : wait);
+}
+
+// A connection attempt failed: retry after 10 s, 20 s, 40 s ...
+static void Failed(Machine *m, double now) { Backoff(m, now, 10); }
+
+static void Arm(Machine *m, double at) { m->armed = YES; m->tries = 0; m->nextTry = at; }
 
 static BOOL Step(Machine *m, Input in) {
     if (in.screen == ScreenUnknown) {
@@ -68,18 +99,30 @@ static BOOL Step(Machine *m, Input in) {
         return NO;
     }
     m->unseenSince = 0;
-    if (in.screen == ScreenOn && m->lastKnown != ScreenOn) { m->armed = YES; m->tries = 0; m->nextTry = in.now; }
+    if (in.cableChanged) m->cableAt = in.now;
+    if (in.screen == ScreenOn && m->lastKnown != ScreenOn) Arm(m, in.now);
+    if (in.screen == ScreenOn && in.cableChanged) Arm(m, in.now + SettleTime);
     if (in.screen == ScreenOff) m->armed = NO;
     m->lastKnown = in.screen;
-    if (in.connected) { m->armed = NO; m->tries = 0; return NO; }
+    if (in.connected) {
+        if (!m->inSession) { m->inSession = YES; m->sessionSince = in.now; }
+        m->armed = NO;
+        return NO;
+    }
+    if (m->inSession) {   // the session just ended
+        double lasted = in.now - m->sessionSince;
+        m->inSession = NO;
+        if (lasted >= SteadySession) m->tries = 0;
+        if (in.screen == ScreenOn && !m->armed) {
+            if (m->cableAt && in.now - m->cableAt <= CableWindow) Arm(m, in.now + SettleTime);
+            else if (in.noOtherScreen) {
+                m->armed = YES;
+                if (lasted < SteadySession) Backoff(m, in.now, SettleTime);   // 3 s, then 6, 12, 24 ... if it keeps dropping
+                else m->nextTry = in.now + SettleTime;
+            }
+        }
+    }
     return m->armed && !in.otherConnected && !in.busy && in.now >= m->nextTry;
-}
-
-static void Failed(Machine *m, double now) {
-    if (++m->tries >= MaxTries) { m->armed = NO; return; }
-    double wait = 10;
-    for (int i = 1; i < m->tries; i++) wait *= 2;
-    m->nextTry = now + (wait > 300 ? 300 : wait);
 }
 
 static void Succeeded(Machine *m, double now) { m->nextTry = now + 15; }   // give the session time to show up
@@ -346,12 +389,12 @@ static void Run(BOOL dryRun) {
     Log(@"sidecar-awake %s %@：iPad 亮屏自动连随航，灭屏不连%@", VERSION, dryRun ? @"观察模式（只看不连）" : @"已启动",
         canConnect || dryRun ? @"" : @"（但系统缺少连接接口，只能观察）");
 
-    __block Machine m = { ScreenUnknown, 0, NO, 0, 0 };
+    __block Machine m = { 0 };
     __block BOOL busy = NO;
     __block double busySince = 0, anchorUntil = 0;
     id anchor = nil;
     BOOL mirrored = NO;
-    BOOL lastFound = NO, lastConnected = NO, warnedAPI = NO, warnedMany = NO;
+    BOOL lastFound = NO, lastConnected = NO, warnedAPI = NO, warnedMany = NO, lastUSB = IPadOnUSB();
     Screen lastScreen = (Screen)-1;
     NSString *lastName = nil;
 
@@ -391,7 +434,11 @@ static void Run(BOOL dryRun) {
             }
             if (anchor && !r.connected && !busy && now > anchorUntil) { anchor = nil; Log(@"随航已断开，移除虚拟屏"); }
 
-            Input in = { r.found ? r.screen : ScreenUnknown, r.connected, r.otherConnected, busy, now };
+            BOOL usbNow = IPadOnUSB(), cableChanged = usbNow != lastUSB;
+            if (cableChanged) Log(@"iPad 数据线%@", usbNow ? @"插上了" : @"拔掉了");
+            lastUSB = usbNow;
+            Input in = { .screen = r.found ? r.screen : ScreenUnknown, .connected = r.connected, .otherConnected = r.otherConnected,
+                         .busy = busy, .noOtherScreen = MacHasNoOtherScreen(), .cableChanged = cableChanged, .now = now };
             if (!Step(&m, in)) continue;
 
             NSString *name = DeviceName(r.pad);
@@ -484,21 +531,24 @@ static int SelfTest(void) {
     int failed = 0, checks = 0;
 #define EXPECT(cond, why) do { checks++; if (!(cond)) { failed++; printf("FAIL %s\n", why); } } while (0)
     Input in;
+#define ON(...) ((Input){ .screen = ScreenOn, __VA_ARGS__ })
 
+    // A Mac with another screen (a MacBook, or a monitor attached).
     Machine m = { 0 };
-    in = (Input){ ScreenOn, NO, NO, NO, 0 };   EXPECT(Step(&m, in), "start with screen on, not connected: connect");
+    in = ON(.now = 0);                         EXPECT(Step(&m, in), "start with screen on, not connected: connect");
     Succeeded(&m, 0);
     in.now = 2;                                EXPECT(!Step(&m, in), "connect in progress window: wait");
     in.connected = YES; in.now = 3;            EXPECT(!Step(&m, in), "connected: nothing to do");
-    in.connected = NO; in.now = 60;            EXPECT(!Step(&m, in), "dropped while screen stays on: leave it");
-    in.screen = ScreenUnknown; in.now = 61;    EXPECT(!Step(&m, in), "brief loss of sight: nothing");
-    in.screen = ScreenOn; in.now = 65;         EXPECT(!Step(&m, in), "seen again after 4 s, still on: no reconnect");
-    in.screen = ScreenOff; in.now = 70;        EXPECT(!Step(&m, in), "screen off: never connect");
+    in.connected = NO; in.now = 100;           EXPECT(!Step(&m, in), "other screen, dropped while on: leave it (your own disconnect)");
+    in.now = 200;                              EXPECT(!Step(&m, in), "and keep leaving it");
+    in.screen = ScreenUnknown; in.now = 201;   EXPECT(!Step(&m, in), "brief loss of sight: nothing");
+    in.screen = ScreenOn; in.now = 205;        EXPECT(!Step(&m, in), "seen again after 4 s, still on: no reconnect");
+    in.screen = ScreenOff; in.now = 210;       EXPECT(!Step(&m, in), "screen off: never connect");
     in.now = 4000;                             EXPECT(!Step(&m, in), "screen still off an hour later: never connect");
     in.screen = ScreenOn; in.now = 4001;       EXPECT(Step(&m, in), "screen turns on: connect");
 
     m = (Machine){ 0 };
-    in = (Input){ ScreenOff, NO, NO, NO, 0 };  EXPECT(!Step(&m, in), "start with screen off: no");
+    in = (Input){ .screen = ScreenOff };       EXPECT(!Step(&m, in), "start with screen off: no");
     in.screen = ScreenOn; in.now = 5;          EXPECT(Step(&m, in), "off -> on: connect");
     Failed(&m, 5);
     in.now = 10;                               EXPECT(!Step(&m, in), "after a failure wait 10 s");
@@ -509,16 +559,67 @@ static int SelfTest(void) {
     in.screen = ScreenOn;  in.now = 10002;     EXPECT(Step(&m, in), "next screen-on starts over");
 
     m = (Machine){ 0 };
-    in = (Input){ ScreenOn, NO, YES, NO, 0 };  EXPECT(!Step(&m, in), "another iPad is connected: no");
-    in = (Input){ ScreenOn, NO, NO, YES, 1 };  EXPECT(!Step(&m, in), "connection already in flight: no");
-    in = (Input){ ScreenOn, NO, NO, NO, 2 };   EXPECT(Step(&m, in), "then free: connect");
+    in = ON(.otherConnected = YES);            EXPECT(!Step(&m, in), "another iPad is connected: no");
+    in = ON(.busy = YES, .now = 1);            EXPECT(!Step(&m, in), "connection already in flight: no");
+    in = ON(.now = 2);                         EXPECT(Step(&m, in), "then free: connect");
 
     m = (Machine){ 0 };
-    in = (Input){ ScreenOn, YES, NO, NO, 0 };  EXPECT(!Step(&m, in), "start already connected: no");
-    in.connected = NO; in.now = 5;             EXPECT(!Step(&m, in), "manual disconnect: no");
+    in = ON(.connected = YES);                 EXPECT(!Step(&m, in), "start already connected: no");
+    in.connected = NO; in.now = 5;             EXPECT(!Step(&m, in), "other screen, manual disconnect: no");
     in.screen = ScreenUnknown;
     for (double t = 6; t <= 50; t += 1) { in.now = t; Step(&m, in); }
     in.screen = ScreenOn; in.now = 51;         EXPECT(Step(&m, in), "out of range 45 s, back with screen on: connect");
+
+    // The iPad is the only screen (Mac mini): a drop while the iPad is on must reconnect.
+    m = (Machine){ 0 };
+    in = ON(.noOtherScreen = YES);             EXPECT(Step(&m, in), "only screen, start on: connect");
+    Succeeded(&m, 0);
+    in.connected = YES; in.now = 3;            Step(&m, in);
+    in.connected = NO; in.now = 100;           EXPECT(!Step(&m, in), "only screen, dropped: settle for 3 s");
+    in.now = 103;                              EXPECT(Step(&m, in), "only screen, dropped while on: reconnect");
+    in.screen = ScreenOff; in.now = 104;       EXPECT(!Step(&m, in), "only screen, but screen went dark: never connect");
+    m = (Machine){ 0 };
+    in = ON(.connected = YES, .noOtherScreen = YES); Step(&m, in);
+    in.connected = NO; in.now = 10;            EXPECT(!Step(&m, in), "only screen, a 10 s session dropped: settle");
+    in.now = 13;                               EXPECT(Step(&m, in), "only screen, short session dropped: first retry within the lock-screen window");
+
+    // Cable pulled out during a session (the 2026-12-12 13:12 case): reconnect over Wi-Fi.
+    m = (Machine){ 0 };
+    in = ON(.connected = YES);                 Step(&m, in);
+    in.cableChanged = YES; in.now = 100;       EXPECT(!Step(&m, in), "cable pulled, session not gone yet: wait");
+    in.cableChanged = NO; in.connected = NO; in.now = 102;
+                                               EXPECT(!Step(&m, in), "session ended by the cable: settle first");
+    in.now = 105;                              EXPECT(Step(&m, in), "session ended by the cable: reconnect the other way");
+    in.noOtherScreen = YES; m = (Machine){ 0 };
+    in = ON(.connected = YES, .noOtherScreen = YES); Step(&m, in);
+    in.cableChanged = YES; in.connected = NO; in.now = 50;
+                                               EXPECT(!Step(&m, in), "only screen, cable pulled and dropped in one poll: settle");
+    in.cableChanged = NO; in.now = 53;         EXPECT(Step(&m, in), "only screen, cable pulled: reconnect over Wi-Fi");
+
+    // Cable plugged back in while the iPad is on and not connected: connect.
+    m = (Machine){ 0 };
+    in = ON(.connected = YES);                 Step(&m, in);
+    in.connected = NO; in.now = 100;           EXPECT(!Step(&m, in), "other screen, manual disconnect: leave it");
+    in.cableChanged = YES; in.now = 150;       EXPECT(!Step(&m, in), "cable plugged in: settle first");
+    in.cableChanged = NO; in.now = 153;        EXPECT(Step(&m, in), "cable plugged in while on: connect");
+    m = (Machine){ 0 };
+    in = (Input){ .screen = ScreenOff, .cableChanged = YES, .now = 10 };
+                                               EXPECT(!Step(&m, in), "cable plugged into a dark iPad: never connect");
+
+    // Only screen, but the session keeps dying right after connecting: back off and give up.
+    m = (Machine){ 0 };
+    int attempts = 0; double t = 0;
+    in = ON(.noOtherScreen = YES);
+    if (Step(&m, in)) attempts++;
+    for (int i = 0; i < 20; i++) {
+        in.connected = YES; in.now = t + 1; Step(&m, in);
+        in.connected = NO;  in.now = t + 6; Step(&m, in);
+        if (!m.armed) break;
+        t = m.nextTry; in.now = t;
+        if (Step(&m, in)) attempts++;
+    }
+    EXPECT(!m.armed && attempts <= MaxTries + 1, "only screen, session keeps dropping: back off, then give up");
+#undef ON
 
     DisplayKind headless[] = { { PlaceholderVendor, PlaceholderModel } };
     DisplayKind padOnly[] = { { SidecarVendor, SidecarModel } };
