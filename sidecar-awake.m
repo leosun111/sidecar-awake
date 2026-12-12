@@ -26,6 +26,11 @@
 //     when the session was lost, so retries continue every 5 s for 90 s even if it goes dark
 //     meanwhile. An iPad you turned off yourself before a drop is still never reconnected.
 //   - Another iPad is already connected -> do nothing.
+//   - Every drop or failed attempt makes macOS pop up a "connection interrupted" notice (a
+//     CFUserNotification shown by UserNotificationCenter) that only an OK click closes. Once the
+//     session is back, those notices are closed by restarting UserNotificationCenter, which macOS
+//     relaunches on demand. Only when every notice on screen appeared after the drop; if another
+//     system dialog was already there, nothing is touched.
 //   - No other screen on this Mac (a Mac mini with only the iPad): macOS closes a Sidecar
 //     session that would be the last online display, so a hidden virtual screen is created
 //     first and mirrored to the iPad. It goes away when the session ends.
@@ -46,9 +51,11 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <IOKit/IOKitLib.h>
 #import <dlfcn.h>
+#import <libproc.h>
+#import <signal.h>
 #import <stdarg.h>
 
-#define VERSION "1.2.0"
+#define VERSION "1.3.0"
 
 static NSString *const Domain = @"local.sidecar-awake";
 static const unsigned long long ScreenOnBit = 1ULL << 39;
@@ -391,6 +398,37 @@ static BOOL MirrorAnchorTo(id anchor, CGDirectDisplayID pad) {
     return CGCompleteDisplayConfiguration(config, kCGConfigureForSession) == kCGErrorSuccess;
 }
 
+#pragma mark - "connection interrupted" notices
+
+static const char *NoticeServer = "/System/Library/CoreServices/UserNotificationCenter.app/Contents/MacOS/UserNotificationCenter";
+
+// On-screen windows of macOS's notice dialog server, by window number.
+static NSSet *NoticeWindows(pid_t *server) {
+    NSMutableSet *ids = [NSMutableSet set];
+    *server = 0;
+    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID));
+    for (NSDictionary *w in windows) {
+        if (![w[(id)kCGWindowOwnerName] isEqual:@"UserNotificationCenter"]) continue;
+        pid_t pid = [w[(id)kCGWindowOwnerPID] intValue];
+        char path[PROC_PIDPATHINFO_MAXSIZE] = { 0 };
+        if (proc_pidpath(pid, path, sizeof path) <= 0 || strcmp(path, NoticeServer) != 0) continue;
+        *server = pid;
+        [ids addObject:w[(id)kCGWindowNumber]];
+    }
+    return ids;
+}
+
+// Close the notices that appeared since `before`, if nothing else is on screen. Returns how many were closed.
+static NSUInteger CloseNewNotices(NSSet *before, BOOL *blocked) {
+    pid_t server = 0;
+    NSSet *now = NoticeWindows(&server);
+    NSMutableSet *fresh = [now mutableCopy];
+    [fresh minusSet:before ?: [NSSet set]];
+    *blocked = fresh.count < now.count;
+    if (!fresh.count || *blocked || !server) return 0;
+    return kill(server, SIGTERM) == 0 ? fresh.count : 0;
+}
+
 static NSString *ScreenName(Screen s) { return s == ScreenOn ? @"亮屏" : s == ScreenOff ? @"灭屏" : @"未知"; }
 
 static void Settle(double seconds) { [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]]; }
@@ -410,6 +448,10 @@ static void Run(BOOL dryRun) {
     __block double busySince = 0, anchorUntil = 0;
     id anchor = nil;
     BOOL mirrored = NO;
+    pid_t noticeServer = 0;
+    NSSet *noticesBefore = NoticeWindows(&noticeServer);   // dialogs already up are never touched
+    BOOL dropped = NO, warnedBlocked = NO, wasConnected = NO;
+    double tidyAt[2] = { 0, 0 };
     BOOL lastFound = NO, lastConnected = NO, warnedAPI = NO, warnedMany = NO, lastUSB = IPadOnUSB();
     Screen lastScreen = (Screen)-1;
     NSString *lastName = nil;
@@ -449,6 +491,23 @@ static void Run(BOOL dryRun) {
                 if (pad && MirrorAnchorTo(anchor, pad)) { mirrored = YES; Log(@"虚拟屏已镜像到 iPad，iPad 成为主屏"); }
             }
             if (anchor && !r.connected && !busy && now > anchorUntil) { anchor = nil; Log(@"随航已断开，移除虚拟屏"); }
+
+            // Close the "connection interrupted" notices once the session is back (2 s and 10 s after).
+            if (!dryRun) {
+                if (wasConnected && !r.connected) dropped = YES;
+                wasConnected = r.connected;
+                if (r.connected && dropped && !tidyAt[0]) { tidyAt[0] = now + 2; tidyAt[1] = now + 10; dropped = NO; warnedBlocked = NO; }
+                for (int i = 0; i < 2; i++) {
+                    if (!tidyAt[i] || now < tidyAt[i]) continue;
+                    tidyAt[i] = 0;
+                    if (!r.connected) continue;
+                    BOOL blocked = NO;
+                    NSUInteger closed = CloseNewNotices(noticesBefore, &blocked);
+                    if (closed) Log(@"随航已连回，关掉 %lu 个系统弹出的「连接中断」提示", (unsigned long)closed);
+                    else if (blocked && !warnedBlocked) { warnedBlocked = YES; Log(@"屏幕上还有断开之前就在的系统对话框，提示留着不动"); }
+                }
+                if (r.connected && !dropped && !tidyAt[0] && !tidyAt[1]) noticesBefore = NoticeWindows(&noticeServer);
+            }
 
             BOOL usbNow = IPadOnUSB(), cableChanged = usbNow != lastUSB;
             if (cableChanged) Log(@"iPad 数据线%@", usbNow ? @"插上了" : @"拔掉了");
